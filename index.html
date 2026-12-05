@@ -46,8 +46,16 @@
   .ok-icon, .err-icon { width: 17px; height: 17px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; font-weight: 700; flex: none; }
   .ok-icon { background: #2e8b47; } .ok-icon::before { content: '✓'; }
   .err-icon { background: #c0392b; } .err-icon::before { content: '!'; }
+  .cliprow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .cliprow span { width: 112px; font-size: 13px; flex: none; }
+  .cliprow select { flex: 1; min-width: 0; }
+  #acctBox { border: 1px solid #dfe5e9; border-radius: 12px; padding: 10px 12px; margin: 4px 0 6px; background: #f7f9fa; }
+  #acctBox input { margin-top: 6px; }
+  .linkbtn { background: none; padding: 6px 0 0; color: #2f6fa5; font-size: 13px; }
+  #ui input[type=password], #ui input[type=email] { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 8px 10px; border: 1px solid #cfd6db; border-radius: 8px; background: #fff; }
   ul { margin: 6px 0 0; padding-left: 18px; }
 </style>
+<script src="config.js"></script>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -67,6 +75,7 @@
     <button id="arLie">Lie down</button>
     <button id="arSleep">Sleep</button>
     <button id="arBed">Bed here</button>
+    <button id="arWalls">Show walls</button>
     <button id="arExit">Exit</button>
   </div>
 </div>
@@ -76,6 +85,26 @@
     <button id="toggle">Hide</button>
   </div>
   <div class="body">
+    <div id="acctBox" hidden>
+      <div id="acctOut">
+        <label>Your account</label>
+        <div class="small">Log in to keep your dog on the server: its 3D model, voice, habits and everything you’ve set up. Log in on any phone and it’s there.</div>
+        <input id="acctEmail" type="email" placeholder="Email" autocomplete="email">
+        <input id="acctPass" type="password" placeholder="Password (at least 6 characters)" autocomplete="current-password">
+        <div class="btns"><button id="loginBtn">Log in</button><button id="signupBtn">Create account</button></div>
+        <button id="forgotBtn" class="linkbtn">Forgot password?</button>
+      </div>
+      <div id="acctNewPass" hidden>
+        <label>Choose a new password</label>
+        <input id="newPass" type="password" placeholder="New password" autocomplete="new-password">
+        <div class="btns"><button id="newPassBtn">Save new password</button></div>
+      </div>
+      <div id="acctIn" hidden>
+        <div class="small">Signed in as <b id="acctWho"></b></div>
+        <div class="btns"><button id="logoutBtn">Log out</button></div>
+      </div>
+      <div id="acctMsg" class="small"></div>
+    </div>
     <p class="small">Upload a dog photo to color the dog, set its size, then start AR on your phone.</p>
 
     <label for="photo">Dog photo</label>
@@ -130,6 +159,15 @@
       <ol id="mSteps"></ol>
     </div>
     <div id="modelInfo" class="small">Load a rigged dog with walk / run / idle (and ideally sit) clips. Use in-place animations if you have the choice.</div>
+    <div id="clipBox" hidden>
+      <label>Its animations</label>
+      <div class="small">If it slides instead of walking, pick the right animation for each action.</div>
+      <div id="clipRows"></div>
+      <label for="stepRate">Leg speed: <span id="stepRateLabel">1.0×</span></label>
+      <input id="stepRate" type="range" min="40" max="200" value="100">
+      <div class="btns"><button id="testWalk">Test walk</button><button id="testRun">Test run</button></div>
+      <div class="btns" id="swapRow" hidden><button id="swapEnds">Swap head and tail</button></div>
+    </div>
 
     <label>Coat colors (simple dog)</label>
     <div class="row">
@@ -455,7 +493,7 @@ const xrActive = () => renderer.xr.isPresenting;
 let floorY = 0;          // height of the real floor in the current space (0 in the preview)
 let xrMode = null;       // 'phone' or 'headset' while in WebXR
 let camMode = false;     // iPhone fallback: camera feed + phone orientation
-let hitSource = null, centerHit = null, phoneTouch = null, phonePet = null;
+let hitSource = null, centerHit = null, phoneTouch = null, phonePet = null, wallSources = [];
 
 function userPos(out = new THREE.Vector3()) {
   camera.getWorldPosition(out);
@@ -471,6 +509,127 @@ function pointNear(center, from, dist) {
 }
 function angleDiff(a, b) { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
 function horizDist(a, b) { return Math.hypot(a.x - b.x, a.z - b.z); }
+
+// ---------- walls: learned from the camera (phone) or the room setup (Quest), so the dog and ball stay in the room ----------
+// Each piece is a patch of wall: a point on the floor line, the direction facing into the room, and a width.
+const walls = [];
+const WALL_HALF = 0.3, WALL_MAX = 500;
+let showWalls = false, wallsDirty = false;
+const wallTan = (w, out) => out.set(w.n.z, 0, -w.n.x);
+function addWall(p, n, half = WALL_HALF, plane = null) {
+  n = new THREE.Vector3(n.x, 0, n.z);
+  if (n.lengthSq() < 0.8) return;                 // not upright enough to be a wall
+  n.normalize();
+  if (!plane) for (const w of walls) {            // seen before: refine it instead of adding another
+    if (w.plane || w.n.dot(n) < 0.85) continue;
+    const dx = p.x - w.p.x, dz = p.z - w.p.z;
+    if (Math.abs(dx * w.n.x + dz * w.n.z) < 0.08 && Math.hypot(dx, dz) < WALL_HALF * 1.2) {
+      w.p.x += dx * 0.2; w.p.z += dz * 0.2; w.n.lerp(n, 0.2).normalize(); w.hits++;
+      wallsDirty = true;
+      return;
+    }
+  }
+  if (walls.length >= WALL_MAX) walls.splice(walls.findIndex(w => !w.plane), 1);
+  walls.push({ p: new THREE.Vector3(p.x, 0, p.z), n, half, plane, hits: 1 });
+  wallsDirty = true;
+}
+function clearWalls() { walls.length = 0; wallsDirty = true; }
+// push a point (the dog, radius r) back out of any wall it's touching; walls block from both sides
+function wallPush(pos, r) {
+  for (const w of walls) {
+    const dx = pos.x - w.p.x, dz = pos.z - w.p.z;
+    const d = dx * w.n.x + dz * w.n.z;
+    if (Math.abs(d) >= r) continue;
+    const lat = Math.abs(dx * w.n.z - dz * w.n.x);
+    if (lat > w.half + r * 0.5) continue;
+    const k = (d >= 0 ? r : -r) - d;
+    pos.x += w.n.x * k; pos.z += w.n.z * k;
+  }
+}
+// where a straight walk from a to b would hit a wall, stopping r before it; returns true if it was cut short
+function wallClamp(a, b, r, out) {
+  out.set(b.x, 0, b.z);
+  let best = 1;
+  for (const w of walls) {
+    const d0 = (a.x - w.p.x) * w.n.x + (a.z - w.p.z) * w.n.z;
+    const d1 = (b.x - w.p.x) * w.n.x + (b.z - w.p.z) * w.n.z;
+    const side = d0 >= 0 ? 1 : -1;
+    const s0 = side * d0, s1 = side * d1;                         // distance on our side; negative once past it
+    if (s1 >= r - 1e-4 || s1 >= s0 - 1e-4) continue;              // ends clear of it, or isn't getting any closer
+    const f = s0 <= r ? 0 : (s0 - r) / (s0 - s1);                 // where it gets within r of the wall
+    if (f >= best) continue;
+    const qx = a.x + (b.x - a.x) * f, qz = a.z + (b.z - a.z) * f;
+    const lat = Math.abs((qx - w.p.x) * w.n.z - (qz - w.p.z) * w.n.x);
+    if (lat > w.half + r * 0.5) continue;
+    best = f;
+  }
+  if (best >= 1) return false;
+  out.set(a.x + (b.x - a.x) * best, 0, a.z + (b.z - a.z) * best);
+  return true;
+}
+// a vertical hit from the camera: the hit's up axis is the wall's face
+const wallN = new THREE.Vector3(), wallP = new THREE.Vector3();
+function wallFromHit(m) {
+  wallN.set(m.elements[4], m.elements[5], m.elements[6]);
+  if (Math.abs(wallN.y) > 0.3) return false;
+  wallP.setFromMatrixPosition(m);
+  const cam = camera.getWorldPosition(tmpW);
+  if ((cam.x - wallP.x) * wallN.x + (cam.z - wallP.z) * wallN.z < 0) wallN.negate(); // face the side you're on
+  addWall(wallP, wallN);
+  return true;
+}
+const tmpW = new THREE.Vector3();
+// Quest: walls from the room setup arrive as planes; cut each into patches along its width
+const planeSeen = new Map();
+function wallsFromPlanes(frame, ref) {
+  const planes = frame.detectedPlanes;
+  if (!planes) return;
+  for (const pl of planes) {
+    if (pl.orientation && pl.orientation !== 'vertical') continue;
+    if (planeSeen.get(pl) === pl.lastChangedTime) continue;
+    const pose = frame.getPose(pl.planeSpace, ref);
+    if (!pose) continue;
+    planeSeen.set(pl, pl.lastChangedTime);
+    for (let i = walls.length - 1; i >= 0; i--) if (walls[i].plane === pl) walls.splice(i, 1);
+    const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
+    const n = new THREE.Vector3(m.elements[4], m.elements[5], m.elements[6]);
+    if (Math.abs(n.y) > 0.3) continue;
+    const pts = pl.polygon.map(q => new THREE.Vector3(q.x, q.y, q.z).applyMatrix4(m));
+    const t = new THREE.Vector3(n.z, 0, -n.x).normalize();
+    const o = new THREE.Vector3().setFromMatrixPosition(m);
+    let lo = Infinity, hi = -Infinity;
+    for (const q of pts) { const u = (q.x - o.x) * t.x + (q.z - o.z) * t.z; lo = Math.min(lo, u); hi = Math.max(hi, u); }
+    if (!isFinite(lo)) continue;
+    const count = Math.max(1, Math.ceil((hi - lo) / (2 * WALL_HALF)));
+    const half = (hi - lo) / count / 2;
+    for (let k = 0; k < count; k++) {
+      const u = lo + half * (2 * k + 1);
+      addWall(new THREE.Vector3(o.x + t.x * u, 0, o.z + t.z * u), n, half + 0.02, pl);
+    }
+  }
+}
+// faint strips on the floor line so you can see what the dog knows about
+const wallViz = (() => {
+  const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ color: 0x7fd3ff, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false }), WALL_MAX);
+  mesh.count = 0; mesh.frustumCulled = false; mesh.renderOrder = 2;
+  scene.add(mesh);
+  return mesh;
+})();
+const vizM = new THREE.Matrix4(), vizQ = new THREE.Quaternion(), vizS = new THREE.Vector3(), vizP = new THREE.Vector3();
+function updateWallViz() {
+  wallViz.visible = xrActive() && (showWalls || !dog.placed) && walls.length > 0;
+  if (!wallViz.visible || !wallsDirty) return;
+  wallsDirty = false;
+  walls.forEach((w, i) => {
+    vizQ.setFromAxisAngle(UP, Math.atan2(w.n.x, w.n.z));
+    vizS.set(w.half * 2, 0.35, 1);
+    vizP.set(w.p.x, floorY + 0.175, w.p.z);
+    wallViz.setMatrixAt(i, vizM.compose(vizP, vizQ, vizS));
+  });
+  wallViz.count = walls.length;
+  wallViz.instanceMatrix.needsUpdate = true;
+}
 
 function placeDog(p) {
   const u = userPos();
@@ -502,10 +661,11 @@ const WALK = 0.75, TROT = 1.25, RUN = 2.6;
 
 // ---------- the pet's profile (saved on this device) ----------
 const profile = { name: '', energy: 0.6, age: 'adult', toy: 'tennis', tilt: true, zoom: false, follow: false, listen: false,
-                  coat: '#c8925a', accent: '#5a3a22', height: 50, bark: null, modelTurns: 0 };
+                  coat: '#c8925a', accent: '#5a3a22', height: 50, bark: null, modelTurns: 0, clipMap: null, stepRate: 1, rigFlip: null };
 function saveProfile() {
   try { localStorage.setItem('petRelive.profile', JSON.stringify(profile)); }
   catch (e) { /* storage full or blocked: keep working without saving */ }
+  cloudQueue();
 }
 function readProfileFromUI() {
   profile.name = $('petName').value.trim();
@@ -522,6 +682,7 @@ function readProfileFromUI() {
 const moveMul = () => (0.75 + 0.5 * profile.energy) * (profile.age === 'senior' ? 0.7 : profile.age === 'puppy' ? 1.1 : 1);
 const calmness = () => (1 - profile.energy) + (profile.age === 'senior' ? 0.45 : profile.age === 'puppy' ? -0.2 : 0);
 
+const goalV = new THREE.Vector3();
 function updateDog(dt, t) {
   if (!dog.placed) return;
   const pos = dogRoot.position;
@@ -556,7 +717,9 @@ function updateDog(dt, t) {
         else if (r < pZoom + 0.25 + pLie) goLieDown(Math.random() < 0.25 * calm ? 'sleep' : 'lie');
         else if (r < 0.8) {
           const a = Math.random() * Math.PI * 2, d = 0.3 + Math.random() * 0.6;
-          goTo(new THREE.Vector3(pos.x + Math.cos(a) * d, 0, pos.z + Math.sin(a) * d), WALK * 0.7);
+          const to = new THREE.Vector3(pos.x + Math.cos(a) * d, 0, pos.z + Math.sin(a) * d);
+          if (walls.length) { wallClamp(pos, to, 0.28 * s + 0.1, to); }
+          if (horizDist(pos, to) > 0.15) goTo(to, WALK * 0.7); else dog.timer = 1;
         } else dog.timer = 2 + Math.random() * 3;
         if (dog.state === 'idle' && dog.timer <= 0) dog.timer = 3 + Math.random() * 3;
       }
@@ -630,8 +793,14 @@ function updateDog(dt, t) {
       break;
   }
 
-  // locomotion
-  const toT = tmpV.subVectors(dog.target, pos).setY(0);
+  // locomotion: aim for the target, or the closest spot before a wall
+  const bodyR = 0.28 * s;
+  let goal = dog.target;
+  if (walls.length && wallClamp(pos, dog.target, bodyR, goalV)) {
+    goal = goalV;
+    if (dog.state === 'walk' && horizDist(pos, goal) < 0.1) { dog.afterWalk = null; dog.state = 'idle'; dog.timer = 2 + Math.random() * 3; desired = 0; }
+  }
+  const toT = tmpV.subVectors(goal, pos).setY(0);
   const dist = toT.length();
   let facing = 1;
   if (desired > 0 && dist > 0.02) {
@@ -653,6 +822,7 @@ function updateDog(dt, t) {
   if (desired === 0 && dog.speed < 0.01) dog.speed = 0;
   pos.x += Math.sin(dog.yaw) * dog.speed * dt;
   pos.z += Math.cos(dog.yaw) * dog.speed * dt;
+  if (walls.length) wallPush(pos, bodyR);
   dogRoot.rotation.y = dog.yaw;
 
   // shared by both dog types: wag clock and what the dog looks at
@@ -856,7 +1026,7 @@ async function loadModelFile(file) {
   try {
     mStep('Reading the file (' + mb(file.size) + ')');
     const buf = await readFileWithProgress(file, mProgress);
-    await loadModelBuffer(buf, file.name, true);
+    await loadModelBuffer(buf, file.name, 'new');
   } catch (err) {
     mFail('Could not use this model');
     $('modelInfo').textContent = (err && err.message ? err.message : String(err)) + '. Use a single .glb (textures inside), or an .fbx with embedded textures.';
@@ -865,7 +1035,8 @@ async function loadModelFile(file) {
   }
 }
 // parse, set up and (optionally) save; used for new files and for the saved copy at start-up
-async function loadModelBuffer(buf, name, save) {
+async function loadModelBuffer(buf, name, mode) {
+  lastModel = { buf, name };
   mStep('Opening the 3D model');
   await paint();
   let obj, clips;
@@ -880,18 +1051,26 @@ async function loadModelBuffer(buf, name, save) {
   mStep('Finding its skeleton and animations');
   await paint();
   setupMeshDog(obj, clips, name);
-  if (!save) for (let i = 0; i < (profile.modelTurns || 0) % 4; i++) { meshDog.orient.rotation.y += Math.PI / 2; refitMeshDog(); } // the turn you chose last time
-  if (!save) { mDone('Ready: ' + name + ' (saved on this device)'); return; }
+  if (mode !== 'new') for (let i = 0; i < (profile.modelTurns || 0) % 4; i++) { meshDog.orient.rotation.y += Math.PI / 2; refitMeshDog(); } // the turn you chose last time
+  if (mode === 'restore') { mDone('Ready: ' + name + (cloudOn() ? ' (from your account)' : ' (saved on this device)')); return; }
   mStep('Saving it on this device');
   await paint();
+  let local = true;
   try {
     await saveModel(name, buf);
-    profile.modelTurns = 0; saveProfile();
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* optional */ }
-    mDone('Ready: ' + name + ' — saved on this device');
-  } catch (e) {
-    mDone('Ready: ' + name + ' (couldn’t save it; you’ll need to load it again next time)');
+  } catch (e) { local = false; }
+  if (mode === 'new') { profile.modelTurns = 0; saveProfile(); }
+  if (mode === 'new' && cloudOn()) {
+    mStep('Uploading it to your account (' + mb(buf.byteLength) + ')');
+    await paint();
+    try { await cloudPushModel(name, buf); mDone('Ready: ' + name + ' — saved to your account'); }
+    catch (e) { mDone('Ready: ' + name + ' — saved on this phone, but the upload failed (' + (e.message || e) + '). Load it again to retry.'); }
+    return;
   }
+  if (mode === 'download') { mDone('Ready: ' + name + ' — from your account'); return; }
+  mDone(local ? 'Ready: ' + name + ' — saved on this device' + (SERVER.url ? '. Log in to keep it on the server.' : '')
+              : 'Ready: ' + name + ' (couldn’t save it; you’ll need to load it again next time)');
 }
 async function restoreSavedModel() {
   let rec = null;
@@ -901,15 +1080,183 @@ async function restoreSavedModel() {
   try {
     mStep('Reading the saved copy (' + mb(rec.buf.byteLength) + ')');
     await paint();
-    await loadModelBuffer(rec.buf, rec.name, false);
+    await loadModelBuffer(rec.buf, rec.name, 'restore');
   } catch (err) {
     mFail('The saved model couldn’t be opened');
     $('modelInfo').textContent = 'Load the .glb again to replace it.';
   }
 }
 
+// ---------- auto-rig: give a skeleton to a dog model that has none (photo-to-3D models are one solid mesh) ----------
+// works on raw vertex positions (x, y, z with y up)
+function rigPlan(pos, flip) {
+  const n = pos.length / 3;
+  let mnx = Infinity, mny = Infinity, mnz = Infinity, mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
+    if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y; if (z < mnz) mnz = z; if (z > mxz) mxz = z;
+  }
+  const H = mxy - mny;
+  const alongZ = (mxz - mnz) >= (mxx - mnx);                    // the body's long side
+  const L = alongZ ? mxz - mnz : mxx - mnx;
+  if (H <= 0 || L <= 0) return null;
+  const U = i => alongZ ? pos[3 * i + 2] : pos[3 * i];          // along the body
+  const W = i => alongZ ? pos[3 * i] : pos[3 * i + 2];          // across it
+  const step = Math.max(1, Math.floor(n / 40000));              // big models: sample
+  // feet: the lowest slice, split front/back at the widest gap, then left/right
+  const low = [];
+  for (let i = 0; i < n; i += step) if (pos[3 * i + 1] < mny + 0.1 * H) low.push(i);
+  if (low.length < 40) return null;
+  const us = low.map(U).sort((a, b) => a - b);
+  let gap = 0, cut = 0;
+  for (let k = 1; k < us.length; k++) if (us[k] - us[k - 1] > gap) { gap = us[k] - us[k - 1]; cut = (us[k] + us[k - 1]) / 2; }
+  if (gap < 0.06 * L) return null;                              // couldn't tell front legs from back legs
+  const wsAll = low.map(W).sort((a, b) => a - b), wMid = wsAll[wsAll.length >> 1];
+  const feet = [[], [], [], []];                                // 0: lowU-left, 1: lowU-right, 2: highU-left, 3: highU-right
+  for (const i of low) feet[(U(i) > cut ? 2 : 0) + (W(i) > wMid ? 1 : 0)].push(i);
+  if (feet.some(f => f.length < 8)) return null;
+  const legs = feet.map(f => {
+    let su = 0, sw = 0; for (const i of f) { su += U(i); sw += W(i); }
+    const u = su / f.length, w = sw / f.length;
+    let r = 0; for (const i of f) r = Math.max(r, Math.hypot(U(i) - u, W(i) - w));
+    return { u, w, r: Math.max(r, 0.03 * L) };
+  });
+  // which end is the head: the chest, neck and head stick out well past the front feet at mid height,
+  // while the rump ends close behind the back feet (big curled tails sit high, thin tails and leashes are few points)
+  const ftU = [(legs[0].u + legs[1].u) / 2, (legs[2].u + legs[3].u) / 2];
+  const bandLo = mny + 0.3 * H, bandHi = mny + 0.6 * H, band = [];
+  for (let i = 0; i < n; i += step) { const y = pos[3 * i + 1]; if (y > bandLo && y < bandHi) band.push(U(i)); }
+  band.sort((a, b) => a - b);
+  const pct = q => band[Math.min(band.length - 1, Math.floor(band.length * q))];
+  const overHi = band.length ? pct(0.98) - ftU[1] : 0, overLo = band.length ? ftU[0] - pct(0.02) : 0;
+  let fwd = overHi >= overLo ? 1 : -1;                        // +1: head toward +U
+  if (flip) fwd = -fwd;
+  const front = fwd > 0 ? [legs[2], legs[3]] : [legs[0], legs[1]];
+  const back = fwd > 0 ? [legs[0], legs[1]] : [legs[2], legs[3]];
+  const uF = (front[0].u + front[1].u) / 2, uB = (back[0].u + back[1].u) / 2;
+  // belly: the lowest body point between the front and back legs
+  let belly = Infinity;
+  const a0 = Math.min(uF, uB), a1 = Math.max(uF, uB), span = a1 - a0;
+  for (let i = 0; i < n; i += step) {
+    const u = U(i);
+    if (u > a0 + 0.3 * span && u < a1 - 0.3 * span) belly = Math.min(belly, pos[3 * i + 1]);
+  }
+  if (!isFinite(belly) || belly < mny + 0.05 * H) belly = mny + 0.35 * H;
+  belly = Math.min(belly, mny + 0.6 * H);
+  const legTop = belly, legLen = legTop - mny;
+  const mid = [];
+  for (let i = 0; i < n; i += step) { const u = U(i); if (u > a0 + 0.3 * span && u < a1 - 0.3 * span) mid.push(pos[3 * i + 1]); }
+  mid.sort((a, b) => a - b);
+  const backY = mid.length ? mid[Math.floor(mid.length * 0.75)] : legTop + 0.6 * (mxy - legTop);
+  const above = mxy - legTop;
+  // tail root: mean height of what sticks out behind the back legs
+  let ty = 0, tc = 0;
+  for (let i = 0; i < n; i += step) { const u = U(i) * fwd; if (u < uB * fwd - 0.08 * L && pos[3 * i + 1] > legTop) { ty += pos[3 * i + 1]; tc++; } }
+  return { alongZ, fwd, L, H, mny, mxy, legTop, legLen, above, uF, uB, front, back, tailY: tc ? ty / tc : legTop + 0.5 * above,
+           backY, wMid };
+}
+const rigStep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+// bone order: 0 Body, 1 Neck, 2 Head, 3 Tail, then per leg (FL, FR, BL, BR): upper, lower
+function rigWeights(P, x, y, z) {
+  const u = P.alongZ ? z : x, w = P.alongZ ? x : z, f = P.fwd, L = P.L;
+  const out = [];                                               // [bone, weight] pairs
+  const legsAll = [P.front[0], P.front[1], P.back[0], P.back[1]];
+  // legs
+  const blend = 0.12 * P.legLen + 0.01 * L;
+  let best = -1, bd = Infinity;
+  legsAll.forEach((g, k) => { const d = Math.hypot(u - g.u, w - g.w) / g.r; if (d < bd) { bd = d; best = k; } });
+  let legW = 0;
+  if (best >= 0 && bd < 1.8) legW = (1 - rigStep(P.legTop - blend, P.legTop + blend, y)) * (1 - rigStep(1.3, 1.8, bd));
+  // head / neck: in front of the front legs and up high
+  const fu = (u - P.uF) * f;                                    // how far forward of the front legs
+  const neckLow = P.legTop + 0.4 * (P.backY - P.legTop);
+  const headZone = rigStep(-0.16 * L, -0.06 * L, fu) * rigStep(neckLow, neckLow + 0.25 * (P.backY - P.legTop), y);
+  const headPart = rigStep(P.backY - 0.04 * P.H, P.backY + 0.04 * P.H, y) * rigStep(-0.1 * L, -0.02 * L, fu) + rigStep(0.08 * L, 0.14 * L, fu) * (1 - rigStep(P.backY - 0.04 * P.H, P.backY + 0.04 * P.H, y)); // the face end goes with the head
+  // tail: behind the back legs, above the belly
+  const bu = (P.uB - u) * f;                                    // how far behind the back legs
+  const tailZone = Math.max(rigStep(-0.22 * L, -0.08 * L, bu) * rigStep(P.backY + 0.02 * P.H, P.backY + 0.08 * P.H, y),   // carried up over the back
+                            rigStep(0.08 * L, 0.15 * L, bu) * rigStep(P.legTop + 0.2 * P.above, P.legTop + 0.35 * P.above, y)); // held out behind
+  let rest = 1;
+  if (legW > 0) {
+    const kneeY = P.mny + 0.5 * P.legLen, kb = 0.12 * P.legLen;
+    const lower = 1 - rigStep(kneeY - kb, kneeY + kb, y);
+    out.push([4 + 2 * best + 1, legW * lower], [4 + 2 * best, legW * (1 - lower)]);
+    rest -= legW;
+  }
+  if (rest > 0 && headZone > 0) { const h = rest * headZone; out.push([2, h * headPart], [1, h * (1 - headPart)]); rest -= h; }
+  if (rest > 0 && tailZone > 0) { const t = rest * tailZone; out.push([3, t]); rest -= t; }
+  if (rest > 1e-4) out.push([0, rest]);
+  out.sort((a, b) => b[1] - a[1]);
+  return out.slice(0, 4);
+}
+// where each bone's pivot sits (in model space)
+function rigJoints(P) {
+  const pt = (u, y, w) => P.alongZ ? [w, y, u] : [u, y, w];
+  const f = P.fwd, L = P.L;
+  const body = pt((P.uF + P.uB) / 2, P.legTop + 0.3 * P.above, P.wMid);
+  const neck = pt(P.uF - 0.1 * L * f, P.legTop + 0.4 * (P.backY - P.legTop), P.wMid);
+  const head = pt(P.uF - 0.04 * L * f, P.backY, P.wMid);
+  const tail = pt(P.uB + 0.02 * L * f, P.backY, P.wMid);
+  const legs = [P.front[0], P.front[1], P.back[0], P.back[1]].map(g => ({
+    upper: pt(g.u, P.legTop + 0.15 * P.legLen, g.w), lower: pt(g.u, P.mny + 0.5 * P.legLen, g.w) }));
+  return { body, neck, head, tail, legs };
+}
+
+// builds the bones (body, neck, head, tail, two per leg), binds the mesh to them, and returns the plan, or null
+function autoRig(obj, flip) {
+  obj.updateMatrixWorld(true);
+  const meshes = [];
+  obj.traverse(o => { if (o.isMesh && !o.isSkinnedMesh && o.geometry && o.geometry.attributes.position) meshes.push(o); });
+  if (!meshes.length) return null;
+  const inv = obj.matrixWorld.clone().invert();
+  const geos = meshes.map(m => { const g = m.geometry.clone(); g.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld)); return g; });
+  let total = 0; geos.forEach(g => { total += g.attributes.position.count; });
+  const all = new Float32Array(total * 3);
+  let o = 0;
+  for (const g of geos) { const p = g.attributes.position; for (let i = 0; i < p.count; i++) { all[o++] = p.getX(i); all[o++] = p.getY(i); all[o++] = p.getZ(i); } }
+  const P = rigPlan(all, flip);
+  if (!P) return null;
+  const J = rigJoints(P);
+  const mk = (name, at, parent, from) => {
+    const b = new THREE.Bone(); b.name = name;
+    b.position.set(at[0] - from[0], at[1] - from[1], at[2] - from[2]);
+    if (parent) parent.add(b);
+    return b;
+  };
+  const body = mk('Body', J.body, null, [0, 0, 0]);
+  const neck = mk('Neck', J.neck, body, J.body);
+  const head = mk('Head', J.head, neck, J.neck);
+  const tail = mk('Tail', J.tail, body, J.body);
+  const legBones = [];
+  ['FrontLeg_L', 'FrontLeg_R', 'BackLeg_L', 'BackLeg_R'].forEach((nm, k) => {
+    const up = mk(nm, J.legs[k].upper, body, J.body);
+    legBones.push(up, mk(nm.replace('Leg', 'LegLower'), J.legs[k].lower, up, J.legs[k].upper));
+  });
+  obj.add(body);
+  obj.updateMatrixWorld(true);
+  const skeleton = new THREE.Skeleton([body, neck, head, tail, ...legBones]);
+  meshes.forEach((m, i) => {
+    const g = geos[i], p = g.attributes.position, n = p.count;
+    const si = new Uint16Array(n * 4), sw = new Float32Array(n * 4);
+    for (let v = 0; v < n; v++) rigWeights(P, p.getX(v), p.getY(v), p.getZ(v)).forEach(([b, x], k) => { si[v * 4 + k] = b; sw[v * 4 + k] = x; });
+    g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(si, 4));
+    g.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sw, 4));
+    const sk = new THREE.SkinnedMesh(g, m.material);
+    sk.name = m.name; sk.castShadow = true; sk.frustumCulled = false;
+    m.parent.remove(m);
+    obj.add(sk);
+    sk.updateMatrixWorld(true);
+    sk.bind(skeleton);
+  });
+  return P;
+}
+let lastModel = null; // the file in memory, so "Swap head and tail" can rebuild it
+
 function setupMeshDog(obj, clips, label) {
   removeMeshDog();
+  let hasBones = false;
+  obj.traverse(o => { if (o.isBone) hasBones = true; });
+  const autoRigged = hasBones ? null : autoRig(obj, profile.rigFlip === label);
   obj.traverse(o => {
     if (o.isMesh) {
       o.castShadow = true;
@@ -934,32 +1281,24 @@ function setupMeshDog(obj, clips, label) {
   const rootBone = bones.find(b => !(b.parent && b.parent.isBone)) || null;
 
   const mixer = new THREE.AnimationMixer(obj);
-  const pick = res => { for (const re of res) { const c = clips.find(cl => re.test(cl.name)); if (c) return c; } return null; };
-  const roles = {
-    idle: pick([/idle|stand|breath/i]),
-    walk: pick([/walk/i]),
-    run: pick([/run|gallop|sprint|trot/i]),
-    sit: pick([/(^|[^a-z])sit/i]),
-    lie: pick([/(^|[^a-z])(lay|lie|lying|rest)/i, /sleep/i]),
-    sleep: pick([/sleep/i]),
-  };
-  if (!roles.walk && !roles.run && !roles.idle && clips.length) roles.walk = clips[0];
-  const actions = {};
-  for (const k in roles) {
-    if (!roles[k]) continue;
-    const a = mixer.clipAction(roles[k]);
-    if (k === 'sit' || (k === 'lie' && roles.lie !== roles.sleep)) { a.setLoop(THREE.LoopOnce, 1); a.clampWhenFinished = true; }
-    actions[k] = a;
+  const roles = guessRoles(clips);
+  // the choices you made for this model last time win over the guesses
+  if (profile.clipMap && profile.clipMap.__model === label) {
+    for (const k of ROLE_KEYS) if (k in profile.clipMap) roles[k] = clips.find(c => c.name === profile.clipMap[k]) || null;
   }
-  let frozenIdle = false;
-  if (!actions.idle && (actions.walk || actions.run)) { actions.idle = actions.walk || actions.run; frozenIdle = true; }
+  const { actions, frozenIdle } = buildActions(mixer, roles);
+  const legs = findLegs(bones, clips);
+  // bones we turn ourselves (head, neck, tail) go back to rest each frame unless an animation already sets them
+  const animated = new Set();
+  for (const c of clips) for (const tr of c.tracks) animated.add(tr.name.split('.')[0]);
+  const still = [head, neck, ...tails].filter(b => b && !animated.has(b.name) && !animated.has(b.uuid)).map(b => ({ b, q: b.quaternion.clone() }));
 
   const orient = new THREE.Group();
   orient.add(obj);
   const fit = new THREE.Group();
   fit.add(orient);
 
-  meshDog = { obj, orient, fit, mixer, actions, roles, head, neck, tails, rootBone, frozenIdle, current: null,
+  meshDog = { obj, orient, fit, mixer, actions, roles, clips, legs, legPhase: 0, head, neck, tails, rootBone, frozenIdle, current: null,
               fitBase: new THREE.Vector3(), rest: new THREE.Vector3(), len: 0.5, label };
   if (actions.idle) { actions.idle.play(); meshDog.current = 'idle'; if (frozenIdle) actions.idle.timeScale = 0; }
   mixer.update(0);
@@ -979,14 +1318,168 @@ function setupMeshDog(obj, clips, label) {
   $('turnBtn').disabled = false;
   $('procBtn').disabled = false;
 
-  const found = Object.keys(roles).filter(k => roles[k]).map(k => `${k} (“${roles[k].name}”)`);
-  const missing = ['idle', 'walk', 'run', 'sit'].filter(k => !roles[k]);
-  $('modelInfo').textContent = `Loaded ${label}. ${clips.length} clip(s). Using: ${found.join(', ') || 'none'}.` +
-    (missing.length ? ` Missing: ${missing.join(', ')} (the dog will use what it has).` : '') +
-    (head ? '' : ' No head bone found, so it won’t turn its head.') +
-    ' If it faces the wrong way, press Turn model 90°.' +
-    ` ${Math.round(tris / 1000)}k triangles` + (tris > 60000 ? ' — heavy: this will heat up your computer and stutter on the Quest; aim for under 30k.' : '.');
+  meshDog.tris = tris;
+  meshDog.still = still;
+  meshDog.autoRigged = !!autoRigged;
+  describeModel();
+  renderClipBox();
 }
+
+// ----- which clip plays for which action -----
+const ROLE_KEYS = ['idle', 'walk', 'run', 'sit', 'lie', 'sleep'];
+const ROLE_LABELS = { idle: 'Standing still', walk: 'Walking', run: 'Running', sit: 'Sitting', lie: 'Lying down', sleep: 'Sleeping' };
+const ROLE_PATTERNS = [ // checked in this order, so "Sit_Down" counts as sitting, not lying
+  ['sleep', /sleep|nap|dream/i],
+  ['sit', /(^|[^a-z])sit/i],
+  ['lie', /(^|[^a-z])(lay|lie|lying|laying|down|rest)/i],
+  ['run', /run|gallop|sprint|canter|jog|trot/i],
+  ['walk', /walk|stroll|step|locomot|move|forward/i],
+  ['idle', /idle|stand|breath|wait|look|default|still/i],
+];
+// how much a clip moves: typical joint turning speed (rad/s) across the bones that move most
+function clipActivity(clip) {
+  const speeds = [];
+  for (const tr of clip.tracks) {
+    if (!tr.name.endsWith('.quaternion') || tr.times.length < 2) continue;
+    const v = tr.values, tm = tr.times;
+    let sum = 0, n = 0;
+    for (let k = 1; k < tm.length; k++) {
+      const a = (k - 1) * 4, b = k * 4;
+      const dot = Math.abs(v[a] * v[b] + v[a + 1] * v[b + 1] + v[a + 2] * v[b + 2] + v[a + 3] * v[b + 3]);
+      const dt = tm[k] - tm[k - 1];
+      if (dt > 0) { sum += 2 * Math.acos(Math.min(1, dot)) / dt; n++; }
+    }
+    if (n) speeds.push(sum / n);
+  }
+  if (!speeds.length) return 0;
+  speeds.sort((x, y) => x - y);
+  return speeds[Math.floor(speeds.length * 0.75)];
+}
+function guessRoles(clips) {
+  const roles = Object.fromEntries(ROLE_KEYS.map(k => [k, null]));
+  const used = new Set();
+  for (const [k, re] of ROLE_PATTERNS) {
+    if (roles[k]) continue;
+    const c = clips.find(cl => !used.has(cl) && re.test(cl.name));
+    if (c) { roles[k] = c; used.add(c); }
+  }
+  // names like "Take 001" or "Animation_0" say nothing: judge those clips by how much they move
+  const rest = clips.filter(c => !used.has(c)).map(c => ({ c, a: clipActivity(c) })).sort((x, y) => x.a - y.a);
+  const moving = rest.filter(r => r.a > 0.6), still = rest.filter(r => r.a <= 0.6);
+  if (!roles.walk && moving.length) roles.walk = moving.shift().c;      // the calmer moving clip is the walk
+  if (!roles.run && moving.length) roles.run = moving.pop().c;          // the busiest one is the run
+  if (!roles.idle && still.length) roles.idle = still[0].c;
+  if (!roles.walk && !roles.run && !roles.idle && clips.length) roles.walk = clips[0];
+  return roles;
+}
+function buildActions(mixer, roles) {
+  mixer.stopAllAction();
+  const actions = {};
+  for (const k of ROLE_KEYS) {
+    if (!roles[k]) continue;
+    const a = mixer.clipAction(roles[k]);
+    const once = k === 'sit' || (k === 'lie' && roles.lie !== roles.sleep);
+    a.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, Infinity);
+    a.clampWhenFinished = once;
+    actions[k] = a;
+  }
+  let frozenIdle = false;
+  if (!actions.idle && (actions.walk || actions.run)) { actions.idle = actions.walk || actions.run; frozenIdle = true; }
+  return { actions, frozenIdle };
+}
+// the four upper legs, by bone name (e.g. "FrontLeg_L", "LeftUpLeg", "thigh.R"), for models with no walk clip
+function findLegs(bones, clips) {
+  const animated = new Set(); // bones some clip moves; the rest we reset each frame so our swing doesn't pile up
+  for (const c of clips) for (const tr of c.tracks) animated.add(tr.name.split('.')[0]);
+  const depth = b => { let d = 0, p = b.parent; while (p && p.isBone) { d++; p = p.parent; } return d; };
+  const side = n => /left|(^|[^a-z])l([^a-z]|$)/i.test(n) ? 'L' : /right|(^|[^a-z])r([^a-z]|$)/i.test(n) ? 'R' : null;
+  const isFront = n => /front|fore|arm|hand|elbow|wrist/i.test(n);
+  const isLeg = n => /leg|thigh|foot|paw|knee|hock|calf|shin|toe|arm|hand|elbow|wrist/i.test(n) && !/clav|shoulder|scapula|pelvis|hips?$/i.test(n);
+  const best = {};
+  for (const b of bones) {
+    const n = b.name;
+    if (!isLeg(n) || NOT_END.test(n)) continue;
+    const sd = side(n);
+    if (!sd) continue;
+    const key = (isFront(n) ? 'F' : 'B') + sd, d = depth(b);
+    if (!best[key] || d < best[key].d) best[key] = { b, d };
+  }
+  const phase = { FL: 0, FR: Math.PI, BL: Math.PI, BR: 0 }; // trot: diagonal pairs together
+  const legs = [];
+  for (const k of ['FL', 'FR', 'BL', 'BR']) if (best[k]) {
+    const b = best[k].b;
+    const knee = b.children.find(c => c.isBone) || null;
+    legs.push({ bone: b, knee, phase: phase[k], front: k[0] === 'F',
+                rest: b.quaternion.clone(), kneeRest: knee && knee.quaternion.clone(),
+                still: !animated.has(b.name) && !animated.has(b.uuid) });
+  }
+  return legs.length >= 2 ? legs : [];
+}
+function describeModel() {
+  const m = meshDog, roles = m.roles;
+  const found = ROLE_KEYS.filter(k => roles[k]).map(k => `${ROLE_LABELS[k].toLowerCase()} (“${roles[k].name}”)`);
+  const moves = roles.walk || roles.run;
+  $('modelInfo').textContent = `Loaded ${m.label}. ${m.clips.length} animation(s). Using: ${found.join(', ') || 'none'}.` +
+    (m.autoRigged ? ' It had no skeleton, so the app built one: 4 legs, head and tail. If the tail moves when it looks around, press Swap head and tail.' :
+     moves ? '' : m.legs.length ? ' No walking animation found, so the app moves its legs itself (pick one below if it has one).'
+                                : ' No walking animation found and no legs recognised, so it will glide. Pick a walking animation below if it has one.') +
+    (m.head ? '' : ' No head bone found, so it won’t turn its head.') +
+    ' If it faces the wrong way, press Turn model 90°.' +
+    ` ${Math.round(m.tris / 1000)}k triangles` + (m.tris > 60000 ? ' — heavy: this will heat up the phone; aim for under 30k.' : '.');
+}
+function renderClipBox() {
+  const m = meshDog, box = $('clipBox'), rows = $('clipRows');
+  box.hidden = false;
+  rows.innerHTML = '';
+  $('swapRow').hidden = !m.autoRigged;
+  rows.hidden = !m.clips.length;
+  for (const k of ROLE_KEYS) {
+    const row = document.createElement('div');
+    row.className = 'cliprow';
+    const lab = document.createElement('span'); lab.textContent = ROLE_LABELS[k];
+    const sel = document.createElement('select');
+    sel.add(new Option('(none)', ''));
+    m.clips.forEach(c => sel.add(new Option(c.name || '(unnamed)', c.name)));
+    sel.value = m.roles[k] ? m.roles[k].name : '';
+    sel.addEventListener('change', () => setRole(k, sel.value));
+    row.append(lab, sel);
+    rows.appendChild(row);
+  }
+  $('stepRate').value = Math.round((profile.stepRate || 1) * 100);
+  $('stepRateLabel').textContent = (profile.stepRate || 1).toFixed(1) + '×';
+}
+function setRole(role, clipName) {
+  const m = meshDog;
+  if (!m) return;
+  m.roles[role] = m.clips.find(c => c.name === clipName) || null;
+  const r = buildActions(m.mixer, m.roles);
+  m.actions = r.actions; m.frozenIdle = r.frozenIdle; m.current = null;
+  profile.clipMap = { __model: m.label };
+  for (const k of ROLE_KEYS) profile.clipMap[k] = m.roles[k] ? m.roles[k].name : null;
+  saveProfile();
+  describeModel();
+}
+$('stepRate').addEventListener('input', () => {
+  profile.stepRate = Number($('stepRate').value) / 100;
+  $('stepRateLabel').textContent = profile.stepRate.toFixed(1) + '×';
+  saveProfile();
+});
+function testMove(speed) {
+  if (!dog.placed) return;
+  initAudio();
+  const d = (speed === RUN ? 1.6 : 1.0) * dog.scale;
+  goTo(new THREE.Vector3(dogRoot.position.x + Math.sin(dog.yaw) * d, 0, dogRoot.position.z + Math.cos(dog.yaw) * d), speed);
+  if (speed === RUN) dog.moveSpeed = RUN;
+}
+$('testWalk').addEventListener('click', () => testMove(WALK));
+$('swapEnds').addEventListener('click', async () => {
+  if (!lastModel || !meshDog) return;
+  profile.rigFlip = profile.rigFlip === meshDog.label ? null : meshDog.label;
+  saveProfile();
+  mStart('Rebuilding the skeleton…');
+  try { await loadModelBuffer(lastModel.buf, lastModel.name, 'restore'); } catch (e) { mFail('Couldn’t rebuild it'); }
+});
+$('testRun').addEventListener('click', () => testMove(RUN));
 
 function refitMeshDog() {
   const m = meshDog;
@@ -1014,6 +1507,7 @@ function removeMeshDog() {
   dogRoot.remove(meshDog.fit);
   meshDog = null;
   model.root.visible = true;
+  $('clipBox').hidden = true;
   $('turnBtn').disabled = true;
   $('procBtn').disabled = true;
 }
@@ -1031,6 +1525,7 @@ function rotateBoneWorld(bone, axisWorld, angle) {
 
 function poseMesh(dt, t, look) {
   const m = meshDog, s = dog.scale, A = m.actions;
+  for (const r of m.still) r.b.quaternion.copy(r.q);
   // pick a clip from what the dog is doing
   let want = 'idle', ts = 1;
   const st = dog.state;
@@ -1040,6 +1535,7 @@ function poseMesh(dt, t, look) {
   else if (dog.speed > 0.06) {
     if (A.run && (dog.speed > 1.4 || !A.walk)) { want = 'run'; ts = dog.speed / (2.0 * Math.max(0.5, s)); }
     else if (A.walk) { want = 'walk'; ts = dog.speed / (0.8 * Math.max(0.5, s)); }
+    ts *= profile.stepRate || 1; // "Leg speed": matches the clip's steps to how fast the dog really moves
   }
   if (!A[want]) want = A.idle ? 'idle' : null;
   if (want && want !== m.current) {
@@ -1054,7 +1550,7 @@ function poseMesh(dt, t, look) {
   }
   const act = m.current ? A[m.current] : null;
   if (act) {
-    if (m.current === 'walk' || m.current === 'run') act.timeScale = THREE.MathUtils.clamp(ts, 0.4, 2);
+    if (m.current === 'walk' || m.current === 'run') act.timeScale = THREE.MathUtils.clamp(ts, 0.3, 3);
     else act.timeScale = (m.current === 'idle' && m.frozenIdle) ? 0 : 1;
   }
   m.mixer.update(dt);
@@ -1083,6 +1579,18 @@ function poseMesh(dt, t, look) {
   dog.lookYaw = THREE.MathUtils.damp(dog.lookYaw, yaw, 5, dt);
   dog.lookPitch = THREE.MathUtils.damp(dog.lookPitch, pitch, 5, dt);
   const right = new THREE.Vector3(-Math.cos(dog.yaw), 0, Math.sin(dog.yaw));
+  // no walking clip playing but it's moving: swing the legs ourselves (trot) and bob the body, so it walks instead of sliding
+  if (m.legs.length && m.current !== 'walk' && m.current !== 'run' && dog.speed > 0.03) {
+    m.legPhase += dt * (dog.speed / Math.max(0.05, 0.3 * s)) * Math.PI * (profile.stepRate || 1);
+    const amp = Math.min(1, dog.speed / (0.4 * s + 0.01)) * 0.5;
+    for (const L of m.legs) {
+      const ph = m.legPhase + L.phase;
+      if (L.still) { L.bone.quaternion.copy(L.rest); if (L.knee) L.knee.quaternion.copy(L.kneeRest); }
+      rotateBoneWorld(L.bone, right, Math.sin(ph) * amp);
+      if (L.knee) rotateBoneWorld(L.knee, right, Math.max(0, -Math.cos(ph)) * amp * 1.1 * (L.front ? -1 : 1));
+    }
+    m.fit.position.y = m.fitBase.y + Math.abs(Math.sin(m.legPhase)) * 0.012 * amp;
+  } else for (const L of m.legs) if (L.still) { L.bone.quaternion.copy(L.rest); if (L.knee) L.knee.quaternion.copy(L.kneeRest); }
   if (m.neck && m.head) {
     rotateBoneWorld(m.neck, UP, dog.lookYaw * 0.55);
     rotateBoneWorld(m.neck, right, dog.lookPitch * 0.5);
@@ -1145,6 +1653,7 @@ $('procBtn').addEventListener('click', () => {
   removeMeshDog();
   forgetModel().catch(() => {});
   profile.modelTurns = 0; saveProfile();
+  if (cloudOn()) cloudRemoveModel().catch(() => {});
   $('modelStatus').hidden = true;
   $('modelInfo').textContent = 'Back to the simple dog. The saved model was removed from this device.';
 });
@@ -1206,6 +1715,7 @@ function command(cmd) {
 }
 function startZoomies() {
   dog.zoomC.copy(dogRoot.position);
+  if (walls.length) for (let i = 0; i < 4; i++) wallPush(dog.zoomC, 0.75 * dog.scale + 0.3); // room for its laps
   dog.zoomA = Math.random() * Math.PI * 2;
   dog.state = 'zoom';
   dog.timer = 3 + Math.random() * 2;
@@ -1290,6 +1800,22 @@ function dropBall() {
   ball.active = true;
   ball.vel.set(Math.sin(dog.yaw) * 0.3, 0.4, Math.cos(dog.yaw) * 0.3);
 }
+const ballPrev = new THREE.Vector3();
+function bounceOffWalls() {
+  for (const w of walls) {
+    const d0 = (ballPrev.x - w.p.x) * w.n.x + (ballPrev.z - w.p.z) * w.n.z;
+    const d1 = (ball.pos.x - w.p.x) * w.n.x + (ball.pos.z - w.p.z) * w.n.z;
+    const side = d0 >= 0 ? 1 : -1;
+    if (side * d1 >= BALL_R) continue;                       // still clear of this wall
+    const f = THREE.MathUtils.clamp((d0 - side * BALL_R) / (d0 - d1 || 1e-6), 0, 1);
+    const qx = ballPrev.x + (ball.pos.x - ballPrev.x) * f, qz = ballPrev.z + (ball.pos.z - ballPrev.z) * f;
+    if (Math.abs((qx - w.p.x) * w.n.z - (qz - w.p.z) * w.n.x) > w.half + BALL_R) continue;
+    const k = side * BALL_R - d1;                            // back out to the near side
+    ball.pos.x += w.n.x * k; ball.pos.z += w.n.z * k;
+    const vn = ball.vel.x * w.n.x + ball.vel.z * w.n.z;
+    if (vn * side < 0) { ball.vel.x -= 1.6 * vn * w.n.x; ball.vel.z -= 1.6 * vn * w.n.z; ball.vel.multiplyScalar(0.85); } // thunk
+  }
+}
 function updateBall(dt) {
   if (ball.carried) {
     getMouth(ball.pos);
@@ -1301,7 +1827,9 @@ function updateBall(dt) {
     while (ball.hist.length > 2 && now - ball.hist[0].t > 0.1) ball.hist.shift();
   } else if (ball.active) {
     ball.vel.y -= 9.8 * dt;
+    ballPrev.copy(ball.pos);
     ball.pos.addScaledVector(ball.vel, dt);
+    if (walls.length) bounceOffWalls();
     if (ball.pos.y < floorY + BALL_R) {
       ball.pos.y = floorY + BALL_R;
       if (ball.vel.y < -0.5) { ball.vel.y *= -0.55; ball.vel.x *= 0.85; ball.vel.z *= 0.85; }
@@ -1311,7 +1839,7 @@ function updateBall(dt) {
         ball.vel.x *= k; ball.vel.z *= k;
       }
     }
-    // keep the ball inside a 3.5 m play circle around the user (no real walls in this prototype)
+    // and inside a 3.5 m play circle around the user, in case a wall hasn't been found
     const u = userPos();
     const dx = ball.pos.x - u.x, dz = ball.pos.z - u.z, d = Math.hypot(dx, dz);
     if (d > 3.5) {
@@ -1462,7 +1990,8 @@ function updateInputs() {
     centerReticle.visible = !!centerHit;
     centerReticle.material.opacity = dog.placed ? 0.35 : 0.85;
     if (centerReticle.visible) centerReticle.position.copy(centerHit).setY(centerHit.y + 0.003);
-    if (!dog.placed) setArHint(centerHit ? 'Tap to place your dog here' : 'Move your phone slowly over the floor');
+    if (!dog.placed) setArHint(centerHit ? 'Tap to place your dog here' + (walls.length ? '' : ' · point at the walls too, so it won’t walk into them')
+                                         : 'Move your phone slowly over the floor and the walls around you');
     if (phoneTouch && ball.held !== phoneTouch) {
       raycaster.ray.copy(controllerRay(phoneTouch));
       const hits = raycaster.intersectObject(dogRoot, true);
@@ -1782,6 +2311,167 @@ for (const id of ['petName', 'energy', 'age', 'toy', 'qTilt', 'qZoom', 'qFollow'
     saveProfile();
   });
 }
+// ---------- account: the dog lives on the server (Supabase), with this phone as a cache ----------
+const SERVER = window.PET_RELIVE_SERVER || {}; // set in config.js
+let sb = null, user = null, cloudTimer = 0, cloudApplying = false;
+const cloudOn = () => !!(sb && user);
+const acctMsg = t => { $('acctMsg').textContent = t || ''; };
+const OWNER_KEY = 'petRelive.owner'; // which account the dog on this phone belongs to
+function cloudQueue() {
+  if (!cloudOn() || cloudApplying) return;
+  clearTimeout(cloudTimer);
+  acctMsg('Saving…');
+  cloudTimer = setTimeout(() => cloudPushProfile().then(() => acctMsg('Saved to your account ✓'),
+                                                         e => acctMsg('Couldn’t save to your account: ' + (e.message || e))), 1500);
+}
+async function cloudPushProfile() {
+  const { error } = await sb.from('pets').upsert({ user_id: user.id, profile, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+  if (error) throw error;
+  try { localStorage.setItem(OWNER_KEY, user.id); } catch (e) { /* fine */ }
+}
+const modelPath = name => user.id + '/model' + (name.toLowerCase().endsWith('.fbx') ? '.fbx' : '.glb');
+async function cloudPushModel(name, buf) {
+  const path = modelPath(name);
+  const up = await sb.storage.from('pets').upload(path, new Blob([buf], { type: 'application/octet-stream' }), { upsert: true, contentType: 'application/octet-stream' });
+  if (up.error) throw up.error;
+  const { error } = await sb.from('pets').upsert({ user_id: user.id, profile, model_path: path, model_name: name, model_size: buf.byteLength,
+                                                   updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+  if (error) throw error;
+}
+async function cloudRemoveModel() {
+  const { data } = await sb.from('pets').select('model_path').eq('user_id', user.id).maybeSingle();
+  if (data && data.model_path) await sb.storage.from('pets').remove([data.model_path]);
+  await sb.from('pets').update({ model_path: null, model_name: null, model_size: null }).eq('user_id', user.id);
+}
+// after logging in: bring the dog from the account, or (first time) put the dog on this phone into the account
+async function cloudPull() {
+  acctMsg('Loading your dog…');
+  const { data, error } = await sb.from('pets').select('*').eq('user_id', user.id).maybeSingle();
+  if (error) { acctMsg('Couldn’t load your dog: ' + error.message + '. Using the copy on this phone.'); return; }
+  let owner = null; try { owner = localStorage.getItem(OWNER_KEY); } catch (e) { /* fine */ }
+  await restoring.catch(() => {}); // let the copy on this phone finish opening first
+  const local = await readModel().catch(() => null);
+  if (!data) {
+    if (owner && owner !== user.id) { resetLocalDog(); acctMsg('New account: set up your dog below. Everything is saved to your account.'); await cloudPushProfile(); return; }
+    acctMsg('Saving the dog on this phone to your account…');
+    try {
+      await cloudPushProfile();
+      if (local && local.buf) await cloudPushModel(local.name, local.buf);
+      acctMsg('Saved to your account ✓');
+    } catch (e) { acctMsg('Couldn’t save to your account: ' + (e.message || e)); }
+    return;
+  }
+  try { localStorage.setItem(OWNER_KEY, user.id); } catch (e) { /* fine */ }
+  cloudApplying = true;
+  try {
+    for (const k of Object.keys(profile)) if (!(k in (data.profile || {}))) profile[k] = null;
+    try { localStorage.setItem('petRelive.profile', JSON.stringify(data.profile || {})); } catch (e) { /* fine */ }
+    barkBuf = null;
+    loadProfile();
+  } finally { cloudApplying = false; }
+  const same = local && local.buf && local.name === data.model_name && local.buf.byteLength === data.model_size;
+  if (!data.model_path) {
+    if (meshDog) { removeMeshDog(); $('modelStatus').hidden = true; }
+    forgetModel().catch(() => {});
+    acctMsg('Your dog is loaded ✓');
+    return;
+  }
+  if (same && meshDog) { acctMsg('Your dog is loaded ✓'); return; }
+  mStart('Downloading your dog from your account…');
+  try {
+    mStep('Downloading ' + data.model_name + ' (' + mb(data.model_size || 0) + ')');
+    await paint();
+    let buf;
+    if (same) buf = local.buf;
+    else {
+      const dl = await sb.storage.from('pets').download(data.model_path);
+      if (dl.error) throw dl.error;
+      buf = await dl.data.arrayBuffer();
+    }
+    removeMeshDog();
+    await loadModelBuffer(buf, data.model_name, 'download');
+    acctMsg('Your dog is loaded ✓');
+  } catch (e) {
+    mFail('Couldn’t download your dog');
+    $('modelInfo').textContent = (e.message || String(e)) + '. Check your connection and log in again.';
+    acctMsg('');
+  }
+}
+function resetLocalDog() {
+  removeMeshDog(); $('modelStatus').hidden = true;
+  forgetModel().catch(() => {});
+  try { localStorage.removeItem('petRelive.profile'); } catch (e) { /* fine */ }
+  barkBuf = null;
+  Object.assign(profile, { name: '', bark: null, modelTurns: 0, clipMap: null, stepRate: 1 });
+  $('petName').value = '';
+  readProfileFromUI();
+}
+function showAccount() {
+  $('acctOut').hidden = !!user;
+  $('acctIn').hidden = !user;
+  if (user) $('acctWho').textContent = user.email || 'you';
+}
+function setUser(u) {
+  const was = user && user.id;
+  user = u || null;
+  showAccount();
+  if (user && user.id !== was) cloudPull().catch(e => acctMsg('Couldn’t load your dog: ' + (e.message || e)));
+}
+async function cloudInit() {
+  if (!SERVER.url || !SERVER.key) return; // no server set up yet: the app works on this phone only
+  $('acctBox').hidden = false;
+  acctMsg('Connecting…');
+  try {
+    const { createClient } = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+    sb = createClient(SERVER.url, SERVER.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+  } catch (e) { acctMsg('Couldn’t reach the server. Your dog is still on this phone.'); return; }
+  sb.auth.onAuthStateChange((ev, session) => {
+    if (ev === 'PASSWORD_RECOVERY') { $('acctNewPass').hidden = false; $('acctOut').hidden = true; acctMsg('Type a new password.'); }
+    setTimeout(() => setUser(session && session.user), 0);
+  });
+  const { data } = await sb.auth.getSession();
+  setUser(data.session && data.session.user);
+  if (!user) acctMsg('');
+}
+async function acctDo(fn) {
+  const email = $('acctEmail').value.trim(), pass = $('acctPass').value;
+  if (!sb) return;
+  ['loginBtn', 'signupBtn'].forEach(id => { $(id).disabled = true; });
+  try { await fn(email, pass); }
+  catch (e) { acctMsg(e.message || String(e)); }
+  finally { ['loginBtn', 'signupBtn'].forEach(id => { $(id).disabled = false; }); }
+}
+$('loginBtn').addEventListener('click', () => acctDo(async (email, password) => {
+  if (!email || !password) { acctMsg('Type your email and password.'); return; }
+  acctMsg('Logging in…');
+  const { error } = await sb.auth.signInWithPassword({ email, password });
+  if (error) acctMsg(error.message === 'Invalid login credentials' ? 'Wrong email or password.' : error.message);
+}));
+$('signupBtn').addEventListener('click', () => acctDo(async (email, password) => {
+  if (!email || password.length < 6) { acctMsg('Type your email and a password of at least 6 characters.'); return; }
+  acctMsg('Creating your account…');
+  const { data, error } = await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+  if (error) { acctMsg(error.message); return; }
+  if (!data.session) acctMsg('Almost done: open the email we sent to ' + email + ', tap the link, then log in here.');
+}));
+$('forgotBtn').addEventListener('click', () => acctDo(async email => {
+  if (!email) { acctMsg('Type your email above first.'); return; }
+  const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+  acctMsg(error ? error.message : 'We sent a link to ' + email + ' to choose a new password.');
+}));
+$('newPassBtn').addEventListener('click', async () => {
+  const password = $('newPass').value;
+  if (password.length < 6) { acctMsg('Use at least 6 characters.'); return; }
+  const { error } = await sb.auth.updateUser({ password });
+  if (error) { acctMsg(error.message); return; }
+  $('acctNewPass').hidden = true; showAccount(); acctMsg('Password changed ✓');
+});
+$('logoutBtn').addEventListener('click', async () => {
+  clearTimeout(cloudTimer);
+  await sb.auth.signOut();
+  acctMsg('Logged out. Your dog stays in your account; it’s also kept on this phone until someone else logs in.');
+});
+
 function loadProfile() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem('petRelive.profile') || 'null'); } catch (e) { saved = null; }
@@ -1894,12 +2584,12 @@ xrBtn.addEventListener('click', async () => {
     let session;
     if (isHeadset) {
       renderer.xr.setReferenceSpaceType('local-floor');
-      session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+      session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection'] });
     } else {
       renderer.xr.setReferenceSpaceType('local');
       $('arOverlay').style.display = 'flex'; // the overlay root must be showing when AR starts
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay'], domOverlay: { root: $('arOverlay') },
+        requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'plane-detection'], domOverlay: { root: $('arOverlay') },
       });
     }
     xrMode = isHeadset ? 'headset' : 'phone';
@@ -1908,6 +2598,13 @@ xrBtn.addEventListener('click', async () => {
     if (xrMode === 'phone') {
       const viewer = await session.requestReferenceSpace('viewer');
       hitSource = await session.requestHitTestSource({ space: viewer });
+      // four more rays fanned out left and right, so walls get found while you look around
+      wallSources = [];
+      if (typeof XRRay !== 'undefined') for (const deg of [-40, -20, 20, 40]) {
+        const a = deg * Math.PI / 180;
+        try { wallSources.push(await session.requestHitTestSource({ space: viewer, offsetRay: new XRRay({ x: 0, y: 0, z: 0 }, { x: Math.sin(a), y: 0, z: -Math.cos(a) }) })); }
+        catch (e) { /* fine: the middle ray still finds walls */ }
+      }
     }
     onXRStart();
     startListening();
@@ -1926,6 +2623,8 @@ function onXRStart() {
   ball.active = false; ball.held = null; ball.carried = false;
   hintPlaced = false;
   floorY = 0;
+  clearWalls(); planeSeen.clear();
+  showWalls = false; $('arWalls').textContent = 'Show walls';
   if (xrMode === 'phone') { $('arOverlay').style.display = 'flex'; setArHint('Move your phone slowly over the floor'); }
   else showHint(HINT_PLACE, 999);
 }
@@ -1942,6 +2641,9 @@ function onXREnd() {
   $('ui').style.display = '';
   $('arOverlay').style.display = 'none';
   if (hitSource) { try { hitSource.cancel(); } catch (e) { /* already gone */ } }
+  for (const ws of wallSources) { try { ws.cancel(); } catch (e) { /* already gone */ } }
+  wallSources = [];
+  clearWalls(); planeSeen.clear();
   hitSource = null; centerHit = null; phoneTouch = null; phonePet = null;
   xrMode = null;
   centerReticle.visible = false;
@@ -1970,6 +2672,13 @@ $('arBed').addEventListener('click', () => {
   }
   placeBed(p);
   setArHint('Bed placed. Say “sleep” or press Sleep and they’ll go lie on it.');
+});
+$('arWalls').addEventListener('click', () => {
+  showWalls = !showWalls;
+  wallsDirty = true;
+  $('arWalls').textContent = showWalls ? 'Hide walls' : 'Show walls';
+  setArHint(walls.length ? `Your dog knows ${walls.length} piece${walls.length === 1 ? '' : 's'} of wall. Point the phone at more walls to add them.`
+                         : 'No walls found yet. Point the phone at the walls for a few seconds; plain white walls are hardest to see.');
 });
 $('arExit').addEventListener('click', () => {
   if (camMode) { stopCameraMode(); return; }
@@ -2071,13 +2780,22 @@ renderer.setAnimationLoop((time, frame) => {
   else if (!xrActive()) controls.update();
   centerHit = null;
   if (frame && hitSource) {
+    const ref = renderer.xr.getReferenceSpace();
     const res = frame.getHitTestResults(hitSource);
-    const pose = res.length ? res[0].getPose(renderer.xr.getReferenceSpace()) : null;
+    const pose = res.length ? res[0].getPose(ref) : null;
     if (pose) {
       hitMat.fromArray(pose.transform.matrix);
       if (hitMat.elements[5] > 0.75) centerHit = new THREE.Vector3().setFromMatrixPosition(hitMat); // only flat, upward surfaces
+      else wallFromHit(hitMat);
+    }
+    for (const ws of wallSources) {
+      const r = frame.getHitTestResults(ws);
+      const wp = r.length ? r[0].getPose(ref) : null;
+      if (wp && Math.abs(wp.transform.matrix[5]) < 0.3) wallFromHit(hitMat.fromArray(wp.transform.matrix));
     }
   }
+  if (frame && xrActive()) { try { wallsFromPlanes(frame, renderer.xr.getReferenceSpace()); } catch (e) { /* no plane support */ } }
+  updateWallViz();
   shadowFloor.position.y = floorY;
   updateInputs();
   updateDog(dt, t);
@@ -2088,11 +2806,12 @@ renderer.setAnimationLoop((time, frame) => {
 
 // start: dog standing in the preview scene
 loadProfile();
+cloudInit();
 applyScale();
 placeDog(new THREE.Vector3());
 dog.popT = 1;
 checkXR();
-restoreSavedModel(); // brings back the realistic dog saved on this device, if there is one
+const restoring = restoreSavedModel(); // brings back the realistic dog saved on this device, if there is one
 </script>
 </body>
 </html>
