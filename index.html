@@ -226,14 +226,17 @@ const setStatus = t => { $('status').textContent = t; };
 
 // ---------- renderer, scene, camera ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-const PREVIEW_PIXEL_RATIO = Math.min(window.devicePixelRatio, 1.25); // full retina resolution is the biggest heat source
-renderer.setPixelRatio(PREVIEW_PIXEL_RATIO);
+// full retina resolution is the biggest heat source: battery saver draws at 1 pixel per screen point, and less if frames get slow
+let qualityScale = 1;
+const previewPixelRatio = () => Math.min(window.devicePixelRatio, (document.getElementById('saver')?.checked ?? true) ? 1 : 1.5) * qualityScale;
+renderer.setPixelRatio(previewPixelRatio());
 renderer.xr.setFoveation(1); // Quest: render the edges of the view at lower detail
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true;
 renderer.xr.setReferenceSpaceType('local-floor');
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false; // the shadow is redrawn every other frame (see the main loop)
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -1042,6 +1045,40 @@ async function loadModelFile(file) {
   }
 }
 // parse, set up and (optionally) save; used for new files and for the saved copy at start-up
+// ----- heavy models: cut the triangle count (same look from a phone's distance, a fraction of the work) -----
+const MAX_TRIS = 30000;
+function countTris(obj) {
+  let n = 0;
+  obj.traverse(o => { if (o.isMesh && o.geometry) { const g = o.geometry; n += (g.index ? g.index.count : g.attributes.position.count) / 3; } });
+  return n;
+}
+let meshopt = null;
+async function lightenModel(obj, target) {
+  try {
+    if (!meshopt) {
+      const mod = await import('https://cdn.jsdelivr.net/npm/meshoptimizer@0.22.0/meshopt_simplifier.module.js');
+      await mod.MeshoptSimplifier.ready;
+      meshopt = mod.MeshoptSimplifier;
+    }
+    const total = countTris(obj);
+    obj.traverse(o => {
+      if (!o.isMesh || !o.geometry || !o.geometry.index) return;
+      const g = o.geometry, pa = g.attributes.position, n = pa.count;
+      const pos = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) { pos[3 * i] = pa.getX(i); pos[3 * i + 1] = pa.getY(i); pos[3 * i + 2] = pa.getZ(i); }
+      const idx = new Uint32Array(g.index.array);
+      const want = Math.max(300, Math.floor(idx.length * target / total / 3) * 3);
+      if (want >= idx.length) return;
+      // vertices stay as they are (texture, skin weights); only which triangles get drawn changes
+      const [out] = meshopt.simplify(idx, pos, 3, want, 0.02, []);
+      if (out.length >= 3) g.setIndex(new THREE.BufferAttribute(n > 65535 ? out : new Uint16Array(out), 1));
+    });
+    return countTris(obj);
+  } catch (e) {
+    return 0; // couldn't load the simplifier: use the model as it is
+  }
+}
+
 async function loadModelBuffer(buf, name, mode) {
   lastModel = { buf, name };
   mStep('Opening the 3D model');
@@ -1054,6 +1091,13 @@ async function loadModelBuffer(buf, name, mode) {
     const gltf = await new Promise((res, rej) => new GLTFLoader().parse(buf, '', res, rej));
     obj = gltf.scene;
     clips = gltf.animations || [];
+  }
+  const tris0 = countTris(obj);
+  if (tris0 > MAX_TRIS * 1.3) {
+    mStep(`Lightening it so your phone stays cool (${Math.round(tris0 / 1000)}k triangles)`);
+    await paint();
+    const after = await lightenModel(obj, MAX_TRIS);
+    if (after) mStep(`Lightened to ${Math.round(after / 1000)}k triangles`);
   }
   mStep('Finding its skeleton and animations');
   await paint();
@@ -2528,6 +2572,7 @@ function loadProfile() {
   setToy(profile.toy);
   if (profile.bark) useBarkBase64(profile.bark).catch(() => { profile.bark = null; });
 }
+$('saver').addEventListener('change', () => { qualityScale = 1; if (!xrActive()) renderer.setPixelRatio(previewPixelRatio()); });
 $('furChk').addEventListener('change', e => model.shells.forEach(sh => { sh.visible = e.target.checked; }));
 $('height').addEventListener('input', () => { $('heightLabel').textContent = heightCm(); applyScale(); });
 $('toggle').addEventListener('click', () => {
@@ -2633,6 +2678,7 @@ xrBtn.addEventListener('click', async () => {
     }
     xrMode = isHeadset ? 'headset' : 'phone';
     session.addEventListener('end', onXREnd);
+    renderer.xr.setFramebufferScaleFactor(isHeadset ? 1 : 0.8);
     await renderer.xr.setSession(session);
     if (xrMode === 'phone') {
       const viewer = await session.requestReferenceSpace('viewer');
@@ -2809,7 +2855,7 @@ window.addEventListener('resize', () => {
 // ---------- main loop ----------
 // In the browser preview: 30 fps while you interact, 10 fps when nothing is moving, 0 when the tab is hidden.
 // On the Quest the headset sets the frame rate, so no cap there.
-let lastFrame = 0, lastInput = performance.now();
+let lastFrame = 0, lastInput = performance.now(), frameNo = 0, slowAvg = 0, qualityCheck = 0;
 ['pointerdown', 'pointermove', 'wheel', 'keydown'].forEach(ev =>
   window.addEventListener(ev, () => { lastInput = performance.now(); }, { passive: true }));
 const hitMat = new THREE.Matrix4();
@@ -2819,7 +2865,7 @@ renderer.setAnimationLoop((time, frame) => {
     if (document.hidden) return;
     if ($('saver').checked) {
       const calm = !camMode && now - lastInput > 8000 && dog.speed < 0.02 && !ball.held && !ball.carried && ball.vel.lengthSq() < 1e-4;
-      const fps = calm ? 10 : 30;
+      const fps = !camMode && !document.hasFocus() ? 5 : calm ? 10 : 30; // another window in front: barely tick
       if (now - lastFrame < 1000 / fps - 1) return;
     }
   }
@@ -2851,8 +2897,22 @@ renderer.setAnimationLoop((time, frame) => {
   updateDog(dt, t);
   updateBall(dt);
   updateHint(dt);
+  frameNo++;
+  if (frameNo % 2 === 0 || xrActive()) renderer.shadowMap.needsUpdate = true;
+  const r0 = performance.now();
   renderer.render(scene, camera);
+  if (!xrActive()) watchQuality(performance.now() - r0 + (r0 - now));
 });
+// if this computer struggles (slow frames for a few seconds), draw fewer pixels; never below 60%
+function watchQuality(ms) {
+  slowAvg = slowAvg * 0.95 + ms * 0.05;
+  if (++qualityCheck < 90) return;
+  qualityCheck = 0;
+  const before = qualityScale;
+  if (slowAvg > 14 && qualityScale > 0.6) qualityScale = Math.max(0.6, qualityScale - 0.15);
+  else if (slowAvg < 5 && qualityScale < 1) qualityScale = Math.min(1, qualityScale + 0.1);
+  if (qualityScale !== before) renderer.setPixelRatio(previewPixelRatio());
+}
 
 // start: dog standing in the preview scene
 loadProfile();
