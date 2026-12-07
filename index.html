@@ -11,10 +11,15 @@
   #arOverlay { position: fixed; inset: 0; display: none; flex-direction: column; justify-content: space-between; pointer-events: none; z-index: 4;
                padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); font-family: system-ui, -apple-system, sans-serif; }
   #arHint { margin: 16px auto 0; background: rgba(20,24,28,0.78); color: #fff; padding: 10px 14px; border-radius: 12px; font-size: 15px; max-width: 86%; text-align: center; line-height: 1.4; }
+  #actBar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;
+            padding: 10px 12px calc(14px + env(safe-area-inset-bottom)); pointer-events: none; }
+  #actBar button { pointer-events: auto; background: rgba(255,255,255,0.94); font-weight: 600; padding: 11px 14px; border-radius: 14px; font-size: 15px;
+                   box-shadow: 0 2px 10px rgba(0,0,0,0.12); }
+  #actBar button:active { transform: scale(0.96); }
   #arBtns { display: flex; gap: 8px; justify-content: center; padding: 0 12px 28px; pointer-events: auto; flex-wrap: wrap; }
   #arBtns button { background: rgba(255,255,255,0.92); font-weight: 600; padding: 12px 14px; border-radius: 14px; font-size: 15px; }
   #arBtns #arExit { background: rgba(20,24,28,0.78); color: #fff; }
-  #ui { z-index: 3; position: fixed; top: 12px; left: 12px; width: min(330px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow-y: auto;
+  #ui { z-index: 3; position: fixed; top: 12px; left: 12px; width: min(330px, calc(100vw - 24px)); max-height: calc(100vh - 24px - var(--bar, 0px)); overflow-y: auto;
         background: rgba(255,255,255,0.92); border-radius: 14px; padding: 14px 16px; box-shadow: 0 4px 20px rgba(0,0,0,0.12); box-sizing: border-box; color: #1d2328; }
   #ui.collapsed .body { display: none; }
   #ui h1 { font-size: 17px; margin: 0; }
@@ -78,6 +83,15 @@
     <button id="arWalls">Show walls</button>
     <button id="arExit">Exit</button>
   </div>
+</div>
+<div id="actBar">
+  <button id="comeBtn">Come here</button>
+  <button id="sitBtn">Sit</button>
+  <button id="pawBtn">Paw</button>
+  <button id="lieBtn">Lie down</button>
+  <button id="sleepBtn">Sleep</button>
+  <button id="throwBtn">Throw ball</button>
+  <button id="walkBtn">Go for a walk</button>
 </div>
 <div id="ui">
   <div class="head">
@@ -181,13 +195,6 @@
     <button id="xrBtn" class="primary" disabled>Checking for AR…</button>
     <button id="camBtn" class="primary" style="display:none;background:#3b444d">Start camera mode</button>
     <div class="btns">
-      <button id="sitBtn">Sit</button>
-      <button id="pawBtn">Paw</button>
-      <button id="lieBtn">Lie down</button>
-      <button id="sleepBtn">Sleep</button>
-    </div>
-    <div class="btns">
-      <button id="throwBtn">Throw ball</button>
       <button id="resetBtn">Reset dog</button>
     </div>
     <label class="small" style="font-weight:400;display:flex;gap:6px;align-items:center"><input id="furChk" type="checkbox" checked> Fur (turn off if your phone gets slow)</label>
@@ -1153,7 +1160,7 @@ function rigPlan(pos, flip) {
   let ty = 0, tc = 0;
   for (let i = 0; i < n; i += step) { const u = U(i) * fwd; if (u < uB * fwd - 0.08 * L && pos[3 * i + 1] > legTop) { ty += pos[3 * i + 1]; tc++; } }
   return { alongZ, fwd, L, H, mny, mxy, legTop, legLen, above, uF, uB, front, back, tailY: tc ? ty / tc : legTop + 0.5 * above,
-           backY, wMid };
+           backY, wMid: (legs[0].w + legs[1].w + legs[2].w + legs[3].w) / 4 }; // centerline between the feet
 }
 const rigStep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 // bone order: 0 Body, 1 Neck, 2 Head, 3 Tail, then per leg (FL, FR, BL, BR): upper, lower
@@ -1291,7 +1298,7 @@ function setupMeshDog(obj, clips, label) {
   // bones we turn ourselves (head, neck, tail) go back to rest each frame unless an animation already sets them
   const animated = new Set();
   for (const c of clips) for (const tr of c.tracks) animated.add(tr.name.split('.')[0]);
-  const still = [head, neck, ...tails].filter(b => b && !animated.has(b.name) && !animated.has(b.uuid)).map(b => ({ b, q: b.quaternion.clone() }));
+  const still = [head, neck, ...tails, autoRigged ? rootBone : null].filter(b => b && !animated.has(b.name) && !animated.has(b.uuid)).map(b => ({ b, q: b.quaternion.clone() }));
 
   const orient = new THREE.Group();
   orient.add(obj);
@@ -1303,11 +1310,12 @@ function setupMeshDog(obj, clips, label) {
   if (actions.idle) { actions.idle.play(); meshDog.current = 'idle'; if (frozenIdle) actions.idle.timeScale = 0; }
   mixer.update(0);
 
-  // face the head toward +Z if we can find it
-  if (head) {
+  // face the head toward +Z: a skeleton we built knows its own front; otherwise go from tail (or middle) to head
+  if (autoRigged) orient.rotation.y = autoRigged.alongZ ? (autoRigged.fwd > 0 ? 0 : Math.PI) : -Math.atan2(autoRigged.fwd, 0);
+  else if (head) {
     fit.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(orient, true);
-    const c = box.getCenter(new THREE.Vector3());
+    const c = tails.length ? tails[0].getWorldPosition(new THREE.Vector3()) : box.getCenter(new THREE.Vector3());
     const hp = head.getWorldPosition(new THREE.Vector3());
     const dx = hp.x - c.x, dz = hp.z - c.z;
     if (Math.hypot(dx, dz) > 1e-4) orient.rotation.y = -Math.atan2(dx, dz);
@@ -1321,6 +1329,8 @@ function setupMeshDog(obj, clips, label) {
   meshDog.tris = tris;
   meshDog.still = still;
   meshDog.autoRigged = !!autoRigged;
+  meshDog.rig = autoRigged ? { ...autoRigged, uC: (autoRigged.uF + autoRigged.uB) / 2 } : null;
+  meshDog.body = autoRigged ? rootBone : null;
   describeModel();
   renderClipBox();
 }
@@ -1591,6 +1601,7 @@ function poseMesh(dt, t, look) {
     }
     m.fit.position.y = m.fitBase.y + Math.abs(Math.sin(m.legPhase)) * 0.012 * amp;
   } else for (const L of m.legs) if (L.still) { L.bone.quaternion.copy(L.rest); if (L.knee) L.knee.quaternion.copy(L.kneeRest); }
+  if (m.rig) poseRigged(m, right);
   if (m.neck && m.head) {
     rotateBoneWorld(m.neck, UP, dog.lookYaw * 0.55);
     rotateBoneWorld(m.neck, right, dog.lookPitch * 0.5);
@@ -1608,6 +1619,34 @@ function poseMesh(dt, t, look) {
   // tail wag on top of the clip, stronger when happy
   const wagAmp = (0.1 + dog.happy * 0.4) / Math.max(1, m.tails.length * 0.7);
   m.tails.forEach((b, i) => rotateBoneWorld(b, UP, Math.sin(dog.wagT - i * 0.6) * wagAmp));
+}
+
+// poses for a skeleton the app built: rear down to sit, belly down to lie, head down to sleep, one paw up to shake
+function poseRigged(m, right) {
+  const R = m.rig, A = m.actions, k = m.fit.scale.x;
+  const sitW = A.sit ? 0 : dog.sitW, lieW = (A.lie || A.sleep) ? 0 : dog.lieW;
+  if (sitW + lieW < 0.01) return;
+  const pawW = dog.pawW * sitW, sleepW = dog.sleepW * lieW;
+  const df = Math.abs(R.uF - R.uC), db = Math.abs(R.uB - R.uC);
+  // tip the body up at the front so the rump drops to the floor while the front feet stay down
+  const a = Math.asin(Math.min(0.75, R.legLen * 1.15 / Math.max(1e-4, df + db))) * sitW;
+  if (m.body) rotateBoneWorld(m.body, right, a);
+  for (const L of m.legs) {
+    let up, lo;
+    if (L.front) {
+      up = -a + lieW * 1.45;                                 // sitting: straight down; lying: stretched out in front
+      lo = -0.1 * lieW;
+      if (pawW > 0.01 && /(^|[^a-z])r([^a-z]|$)|right/i.test(L.bone.name)) { up += 1.6 * pawW; lo -= 1.0 * pawW; } // shake a paw
+    } else {
+      up = sitW * 1.0 + lieW * 1.25;                         // back legs tucked under
+      lo = -(sitW * 1.6 + lieW * 1.9);
+    }
+    rotateBoneWorld(L.bone, right, up);
+    if (L.knee) rotateBoneWorld(L.knee, right, lo);
+  }
+  m.fit.position.y -= (Math.sin(a) * df + lieW * R.legLen * 0.92) * k;
+  if (m.neck) rotateBoneWorld(m.neck, right, -0.5 * sleepW - 0.12 * lieW + (pawW > 0.01 ? 0.12 * pawW : 0));
+  if (m.tails[0]) rotateBoneWorld(m.tails[0], UP, 0.55 * sleepW);  // curled round when asleep
 }
 
 // points on whichever dog is active
@@ -2618,7 +2657,7 @@ function onXRStart() {
   scene.background = null;
   grid.visible = false;
   controls.enabled = false;
-  $('ui').style.display = 'none';
+  $('ui').style.display = 'none'; $('actBar').style.display = 'none';
   dog.placed = false; dogRoot.visible = false;
   ball.active = false; ball.held = null; ball.carried = false;
   hintPlaced = false;
@@ -2638,7 +2677,7 @@ function onXREnd() {
   grid.visible = true;
   controls.enabled = true;
   hint.visible = false;
-  $('ui').style.display = '';
+  $('ui').style.display = ''; $('actBar').style.display = '';
   $('arOverlay').style.display = 'none';
   if (hitSource) { try { hitSource.cancel(); } catch (e) { /* already gone */ } }
   for (const ws of wallSources) { try { ws.cancel(); } catch (e) { /* already gone */ } }
@@ -2657,6 +2696,17 @@ function onXREnd() {
 function setArHint(text) { if ($('arHint').textContent !== text) $('arHint').textContent = text; }
 $('arBtns').addEventListener('beforexrselect', e => e.preventDefault()); // button taps shouldn't also tap the scene
 $('arThrow').addEventListener('click', throwFromView);
+$('comeBtn').addEventListener('click', () => { initAudio(); if (dog.placed) goTo(pointNear(userPos(), dogRoot.position, 0.5 + 0.3 * dog.scale), TROT); });
+$('walkBtn').addEventListener('click', () => {               // a stroll somewhere near you, so you can watch it walk
+  initAudio();
+  if (!dog.placed) return;
+  const u = userPos(), a = Math.random() * Math.PI * 2, d = (0.8 + Math.random() * 0.8) * Math.max(0.6, dog.scale);
+  const to = new THREE.Vector3(u.x + Math.cos(a) * d, 0, u.z + Math.sin(a) * d);
+  if (walls.length) wallClamp(dogRoot.position, to, 0.28 * dog.scale + 0.1, to);
+  goTo(to, WALK);
+});
+// keep the settings panel above the action bar on small screens
+new ResizeObserver(() => document.documentElement.style.setProperty('--bar', $('actBar').offsetHeight + 'px')).observe($('actBar'));
 $('arCome').addEventListener('click', () => { if (dog.placed) goTo(pointNear(userPos(), dogRoot.position, 0.5 + 0.3 * dog.scale), TROT); });
 for (const [id, cmd] of [['arSit', 'sit'], ['arPaw', 'paw'], ['arLie', 'lie'], ['arSleep', 'sleep'],
                          ['sitBtn', 'sit'], ['pawBtn', 'paw'], ['lieBtn', 'lie'], ['sleepBtn', 'sleep']]) {
@@ -2723,7 +2773,7 @@ async function startCameraMode() {
   scene.background = null;
   grid.visible = false;
   controls.enabled = false;
-  $('ui').style.display = 'none';
+  $('ui').style.display = 'none'; $('actBar').style.display = 'none';
   $('arOverlay').style.display = 'flex';
   camera.position.set(0, 1.3, 0);
   camera.quaternion.setFromEuler(new THREE.Euler(-0.6, 0, 0));
@@ -2740,7 +2790,7 @@ function stopCameraMode() {
   camStream = null;
   $('camVideo').style.display = 'none';
   $('arOverlay').style.display = 'none';
-  $('ui').style.display = '';
+  $('ui').style.display = ''; $('actBar').style.display = '';
   scene.background = previewBg;
   grid.visible = true;
   controls.enabled = true;
